@@ -1,0 +1,9 @@
+{
+  "command": "node",
+  "args": [
+    "../updater/main.mjs"
+  ],
+  "restart_policy": "always",
+  "display_name": "Plugin Updater Daemon",
+  "description": "Checks updates for self-installed plugins on Antigravity startup and injects a compact update button and bottom-right notification toast."
+}

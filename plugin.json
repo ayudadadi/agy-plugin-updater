@@ -1,0 +1,22 @@
+{
+  "name": "plugin-updater",
+  "displayName": "Plugin Updater",
+  "version": "1.0.0",
+  "description": "Auto-check updates for self-installed Antigravity plugins on startup, with an in-app update button and bottom-right floating notification toast.",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "ayudadadi",
+    "url": "https://github.com/ayudadadi"
+  },
+  "homepage": "https://github.com/ayudadadi/agy-plugin-updater",
+  "repository": "https://github.com/ayudadadi/agy-plugin-updater",
+  "license": "MIT",
+  "keywords": [
+    "antigravity",
+    "plugin",
+    "updater",
+    "auto-update",
+    "toast",
+    "sidecar"
+  ]
+}
