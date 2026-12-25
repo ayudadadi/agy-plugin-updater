@@ -110,6 +110,198 @@ test('updatePlugin refuses to clobber dirty git working tree', async () => {
   assert.match(res.error, /未提交/);
 });
 
+test('updatePlugin fails cleanly on detached HEAD without running fetch/pull/installer', async () => {
+  let installerCalled = false;
+  let fetchCalled = false;
+  const res = await updatePlugin(
+    {
+      id: 'obsidian-prism',
+      dir: '/tmp/fake',
+      displayName: 'Obsidian Prism',
+      version: '1.1.1',
+      strategy: 'local-git-repo',
+      sourceRepoDir: '/private/tmp/obsidian-prism-repo',
+      installerScript: '/private/tmp/obsidian-prism-repo/tools/install-plugin.cjs',
+    },
+    {
+      gitFn: async (args) => {
+        if (args[0] === 'status') return { ok: true, stdout: '', stderr: '' };
+        if (args[0] === 'symbolic-ref') return { ok: false, stdout: '', stderr: '' };
+        if (args[0] === 'fetch') fetchCalled = true;
+        throw new Error(`unexpected git call: ${args.join(' ')}`);
+      },
+      nodeScriptFn: async () => {
+        installerCalled = true;
+        return { ok: true, stdout: '', stderr: '' };
+      },
+    }
+  );
+  assert.equal(res.ok, false);
+  assert.match(res.error, /detached HEAD/);
+  assert.equal(fetchCalled, false);
+  assert.equal(installerCalled, false);
+});
+
+test('updatePlugin fails cleanly when branch has no upstream tracking branch', async () => {
+  let installerCalled = false;
+  const res = await updatePlugin(
+    {
+      id: 'obsidian-prism',
+      dir: '/tmp/fake',
+      displayName: 'Obsidian Prism',
+      version: '1.1.1',
+      strategy: 'local-git-repo',
+      sourceRepoDir: '/tmp/fake-repo',
+      installerScript: '/tmp/fake-repo/tools/install-plugin.cjs',
+    },
+    {
+      gitFn: async (args) => {
+        if (args[0] === 'status') return { ok: true, stdout: '', stderr: '' };
+        if (args[0] === 'symbolic-ref') return { ok: true, stdout: 'main\n', stderr: '' };
+        if (args[0] === 'rev-parse' && args[3] === '@{u}') return { ok: false, stdout: '', stderr: 'no upstream' };
+        throw new Error(`unexpected git call: ${args.join(' ')}`);
+      },
+      nodeScriptFn: async () => {
+        installerCalled = true;
+        return { ok: true, stdout: '', stderr: '' };
+      },
+    }
+  );
+  assert.equal(res.ok, false);
+  assert.match(res.error, /upstream/);
+  assert.equal(installerCalled, false);
+});
+
+test('updatePlugin rejects no-op pull when HEAD and version are unchanged', async () => {
+  let installerCalled = false;
+  const res = await updatePlugin(
+    {
+      id: 'obsidian-prism',
+      dir: '/tmp/fake',
+      displayName: 'Obsidian Prism',
+      version: '1.1.1',
+      strategy: 'local-git-repo',
+      sourceRepoDir: '/tmp/fake-repo',
+      installerScript: '/tmp/fake-repo/tools/install-plugin.cjs',
+    },
+    {
+      gitFn: async (args) => {
+        if (args[0] === 'status') return { ok: true, stdout: '', stderr: '' };
+        if (args[0] === 'symbolic-ref') return { ok: true, stdout: 'main\n', stderr: '' };
+        if (args[0] === 'rev-parse' && args[3] === '@{u}') return { ok: true, stdout: 'origin/main\n', stderr: '' };
+        if (args[0] === 'rev-parse' && args[1] === 'HEAD') return { ok: true, stdout: '438dad0e\n', stderr: '' };
+        if (args[0] === 'fetch') return { ok: true, stdout: '', stderr: '' };
+        if (args[0] === 'pull') return { ok: true, stdout: 'Already up to date.\n', stderr: '' };
+        throw new Error(`unexpected git call: ${args.join(' ')}`);
+      },
+      readJsonFn: () => ({ version: '1.1.1' }),
+      nodeScriptFn: async () => {
+        installerCalled = true;
+        return { ok: true, stdout: '', stderr: '' };
+      },
+    }
+  );
+  assert.equal(res.ok, false);
+  assert.match(res.error, /v1\.1\.1/);
+  assert.match(res.error, /源码提交未变化/);
+  assert.equal(installerCalled, false);
+});
+
+test('updatePlugin succeeds when HEAD is unchanged but source repo version is newer than installed', async () => {
+  let installerCalled = false;
+  let installedVersion = '1.1.1';
+  const res = await updatePlugin(
+    {
+      id: 'obsidian-prism',
+      dir: path.join('installed', 'obsidian-prism'),
+      displayName: 'Obsidian Prism',
+      version: '1.1.1',
+      strategy: 'local-git-repo',
+      sourceRepoDir: path.join('repo', 'obsidian-prism'),
+      installerScript: path.join('repo', 'obsidian-prism', 'tools', 'install-plugin.cjs'),
+    },
+    {
+      gitFn: async (args) => {
+        if (args[0] === 'status') return { ok: true, stdout: '', stderr: '' };
+        if (args[0] === 'symbolic-ref') return { ok: true, stdout: 'main\n', stderr: '' };
+        if (args[0] === 'rev-parse' && args[3] === '@{u}') return { ok: true, stdout: 'origin/main\n', stderr: '' };
+        if (args[0] === 'rev-parse' && args[1] === 'HEAD') return { ok: true, stdout: 'abcdef12\n', stderr: '' };
+        if (args[0] === 'fetch') return { ok: true, stdout: '', stderr: '' };
+        if (args[0] === 'pull') return { ok: true, stdout: 'Already up to date.\n', stderr: '' };
+        throw new Error(`unexpected git call: ${args.join(' ')}`);
+      },
+      readJsonFn: (p) => {
+        if (String(p).includes(path.join('repo', 'obsidian-prism'))) return { version: '1.1.3' };
+        return { version: installedVersion };
+      },
+      nodeScriptFn: async () => {
+        installerCalled = true;
+        installedVersion = '1.1.3';
+        return { ok: true, stdout: '', stderr: '' };
+      },
+    }
+  );
+  assert.equal(installerCalled, true);
+  assert.equal(res.ok, true);
+  assert.equal(res.newVersion, '1.1.3');
+});
+
+test('updatePlugin succeeds when HEAD advances and version upgrades', async () => {
+  let revCalls = 0;
+  let installedVersion = '1.1.1';
+  const res = await updatePlugin(
+    {
+      id: 'obsidian-prism',
+      dir: '/tmp/installed',
+      displayName: 'Obsidian Prism',
+      version: '1.1.1',
+      strategy: 'local-git-repo',
+      sourceRepoDir: '/tmp/repo',
+      installerScript: '/tmp/repo/tools/install-plugin.cjs',
+    },
+    {
+      gitFn: async (args) => {
+        if (args[0] === 'status') return { ok: true, stdout: '', stderr: '' };
+        if (args[0] === 'symbolic-ref') return { ok: true, stdout: 'main\n', stderr: '' };
+        if (args[0] === 'rev-parse' && args[3] === '@{u}') return { ok: true, stdout: 'origin/main\n', stderr: '' };
+        if (args[0] === 'rev-parse' && args[1] === 'HEAD') {
+          revCalls += 1;
+          return { ok: true, stdout: revCalls === 1 ? '438dad0e\n' : '9999aaaa\n', stderr: '' };
+        }
+        if (args[0] === 'fetch') return { ok: true, stdout: '', stderr: '' };
+        if (args[0] === 'pull') return { ok: true, stdout: 'Updating 438dad0e..9999aaaa\n', stderr: '' };
+        throw new Error(`unexpected git call: ${args.join(' ')}`);
+      },
+      readJsonFn: () => ({ version: installedVersion }),
+      nodeScriptFn: async () => {
+        installedVersion = '1.1.3';
+        return { ok: true, stdout: '', stderr: '' };
+      },
+    }
+  );
+  assert.equal(res.ok, true);
+  assert.equal(res.newVersion, '1.1.3');
+});
+
+test('updatePlugin rejects install-script exit 0 when version did not advance', async () => {
+  const res = await updatePlugin(
+    {
+      id: 'agy-fast',
+      dir: '/tmp/agy-fast',
+      displayName: 'agy-fast',
+      version: '0.4.0',
+      strategy: 'install-script',
+      installerScript: '/tmp/agy-fast/scripts/install.mjs',
+    },
+    {
+      readJsonFn: () => ({ version: '0.4.0' }),
+      nodeScriptFn: async () => ({ ok: true, stdout: 'done', stderr: '' }),
+    }
+  );
+  assert.equal(res.ok, false);
+  assert.match(res.error, /未实际升级/);
+});
+
 test('checkPluginUpdate respects stable channel for local-git-repo', async () => {
   const res = await checkPluginUpdate(
     {
@@ -142,6 +334,7 @@ test('checkPluginUpdate respects stable channel for local-git-repo', async () =>
   assert.equal(res.updateAvailable, true);
   assert.equal(res.latestVersion, '1.2.0');
   assert.equal(res.canUpdate, true);
+  assert.match(res.message, /临时目录/);
 });
 
 test('isEligibleTarget matches Antigravity main page and skips data/devtools/plugin targets', () => {

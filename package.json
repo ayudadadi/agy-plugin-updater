@@ -1,6 +1,6 @@
 {
   "name": "agy-plugin-updater",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "In-app plugin update checker button and bottom-right update toast for self-installed Google Antigravity plugins.",
   "type": "module",
   "license": "MIT",

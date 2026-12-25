@@ -1,7 +1,7 @@
 {
   "name": "plugin-updater",
   "displayName": "Plugin Updater",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Auto-check updates for self-installed Antigravity plugins on startup, with an in-app update button and bottom-right floating notification toast.",
   "logo": "assets/logo.svg",
   "author": {

@@ -442,6 +442,21 @@ async function checkGitBehindCommits(repoDir, gitFn = runGit) {
   };
 }
 
+function isTempRepoDir(dirPath) {
+  if (typeof dirPath !== 'string' || !dirPath.trim()) return false;
+  const norm = path.resolve(dirPath.trim()).replace(/\\/g, '/').toLowerCase();
+  const sysTmp = path.resolve(os.tmpdir()).replace(/\\/g, '/').toLowerCase().replace(/\/+$/, '');
+  if (sysTmp && (norm === sysTmp || norm.startsWith(`${sysTmp}/`))) return true;
+  const rawNorm = dirPath.trim().replace(/\\/g, '/').toLowerCase();
+  return /^\/(?:private\/)?tmp(?:\/|$)|^\/var\/tmp(?:\/|$)/.test(rawNorm);
+}
+
+function withTempDirHint(message, repoDir) {
+  if (!isTempRepoDir(repoDir)) return message;
+  const hint = '源码位于临时目录，可能被系统清理';
+  return message ? `${message}（${hint}）` : hint;
+}
+
 export async function checkPluginUpdate(plugin, deps = {}) {
   const fetchFn = deps.fetchFn || fetch;
   const gitFn = deps.gitFn || runGit;
@@ -509,7 +524,7 @@ export async function checkPluginUpdate(plugin, deps = {}) {
             latestVersion: latest.version,
             releaseUrl,
             canUpdate: true,
-            message: plugin.updateChannel === 'beta' ? 'Beta 新版本' : '新版本可用',
+            message: withTempDirHint(plugin.updateChannel === 'beta' ? 'Beta 新版本' : '新版本可用', plugin.sourceRepoDir),
           };
         }
         return {
@@ -518,7 +533,7 @@ export async function checkPluginUpdate(plugin, deps = {}) {
           updateAvailable: false,
           latestVersion: plugin.version,
           releaseUrl,
-          message: '已是最新',
+          message: withTempDirHint('已是最新', plugin.sourceRepoDir),
         };
       }
       // Fallback for tagless git repos: check commit count ahead on upstream
@@ -533,7 +548,7 @@ export async function checkPluginUpdate(plugin, deps = {}) {
             latestVersion: `${gitInfo.remote} (+${gitInfo.behind})`,
             releaseUrl: gh?.releasesUrl || null,
             canUpdate: true,
-            message: `落后 ${gitInfo.behind} 个提交`,
+            message: withTempDirHint(`落后 ${gitInfo.behind} 个提交`, plugin.sourceRepoDir),
           };
         }
         return {
@@ -541,7 +556,7 @@ export async function checkPluginUpdate(plugin, deps = {}) {
           status: 'up-to-date',
           latestVersion: plugin.version || gitInfo.head,
           releaseUrl: gh?.releasesUrl || null,
-          message: '已是最新',
+          message: withTempDirHint('已是最新', plugin.sourceRepoDir),
         };
       } catch (gitErr) {
         throw apiError || gitErr;
@@ -614,6 +629,8 @@ export async function updatePlugin(plugin, deps = {}) {
 
   try {
     if (plugin.strategy === 'install-script') {
+      const beforeMeta = readJsonFn(path.join(plugin.dir, 'plugin.json')) || {};
+      const beforeVersion = normalizeVersion(beforeMeta.version || plugin.version);
       const res = await nodeScriptFn(plugin.installerScript, ['update'], {
         cwd: plugin.dir,
         timeoutMs: 180000,
@@ -624,6 +641,16 @@ export async function updatePlugin(plugin, deps = {}) {
       }
       const nextMeta = readJsonFn(path.join(plugin.dir, 'plugin.json')) || {};
       const newVersion = normalizeVersion(nextMeta.version || plugin.version);
+      if (
+        parseSemver(beforeVersion) &&
+        parseSemver(newVersion) &&
+        compareSemver(newVersion, beforeVersion) <= 0
+      ) {
+        return {
+          ok: false,
+          error: `更新后版本仍为 v${newVersion}（未实际升级），请手动运行更新脚本检查。`,
+        };
+      }
       return {
         ok: true,
         newVersion,
@@ -643,6 +670,30 @@ export async function updatePlugin(plugin, deps = {}) {
           error: '本地源码仓库有未提交的修改，已跳过自动覆盖，请手动处理。',
         };
       }
+
+      // Guard against detached HEAD or missing upstream (e.g. single-tag shallow clone)
+      // so git pull cannot silently report "Already up to date."
+      const branchRes = await gitFn(['symbolic-ref', '--quiet', '--short', 'HEAD'], plugin.sourceRepoDir, 5000);
+      const branch = branchRes.ok ? branchRes.stdout.trim() : '';
+      if (!branch) {
+        return {
+          ok: false,
+          error: '本地源码仓库处于 detached HEAD 状态（可能是单标签浅克隆），无法自动 pull 更新，请切换到跟踪分支或重新克隆。',
+        };
+      }
+      const upstreamRes = await gitFn(['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}'], plugin.sourceRepoDir, 5000);
+      if (!upstreamRes.ok || !upstreamRes.stdout.trim()) {
+        return {
+          ok: false,
+          error: `当前分支 ${branch} 未设置 upstream 跟踪分支，无法自动 pull 更新。`,
+        };
+      }
+
+      const beforeMeta = readJsonFn(path.join(plugin.dir, 'plugin.json')) || {};
+      const beforeVersion = normalizeVersion(beforeMeta.version || plugin.version);
+      const headBeforeRes = await gitFn(['rev-parse', 'HEAD'], plugin.sourceRepoDir, 5000);
+      const headBefore = headBeforeRes.ok ? headBeforeRes.stdout.trim() : '';
+
       const fetchRes = await gitFn(['fetch', '--tags', 'origin'], plugin.sourceRepoDir, 45000);
       if (!fetchRes.ok) {
         return { ok: false, error: fetchRes.stderr.trim() || 'git fetch 失败' };
@@ -651,7 +702,29 @@ export async function updatePlugin(plugin, deps = {}) {
       if (!pullRes.ok) {
         return { ok: false, error: pullRes.stderr.trim() || 'git pull --ff-only 失败' };
       }
+
+      const headAfterRes = await gitFn(['rev-parse', 'HEAD'], plugin.sourceRepoDir, 5000);
+      const headAfter = headAfterRes.ok ? headAfterRes.stdout.trim() : '';
+      const headUnchanged = Boolean(headBefore && headAfter && headBefore === headAfter);
+
       if (plugin.strategy === 'local-git-repo' && plugin.installerScript) {
+        // Avoid pointless reinstall / daemon restart when neither HEAD nor source version moved.
+        const sourceMeta = readJsonFn(path.join(plugin.sourceRepoDir, 'plugin.json')) || {};
+        const sourceVersion = normalizeVersion(sourceMeta.version || '');
+        const sourceVersionNewer = Boolean(
+          parseSemver(beforeVersion) &&
+          parseSemver(sourceVersion) &&
+          compareSemver(sourceVersion, beforeVersion) > 0
+        );
+        if (headUnchanged && !sourceVersionNewer) {
+          return {
+            ok: false,
+            error: beforeVersion
+              ? `更新后版本仍为 v${beforeVersion}（源码提交未变化），请检查仓库 remote/fetch 配置。`
+              : '源码提交未变化，请检查仓库 remote/fetch 配置。',
+          };
+        }
+
         const instRes = await nodeScriptFn(plugin.installerScript, [], {
           cwd: plugin.sourceRepoDir,
           timeoutMs: 120000,
@@ -661,8 +734,21 @@ export async function updatePlugin(plugin, deps = {}) {
           return { ok: false, error: msg };
         }
       }
+
       const nextMeta = readJsonFn(path.join(plugin.dir, 'plugin.json')) || {};
       const newVersion = normalizeVersion(nextMeta.version || plugin.version);
+
+      const hasSemverPair = Boolean(parseSemver(beforeVersion) && parseSemver(newVersion));
+      const versionUnchanged = hasSemverPair && compareSemver(newVersion, beforeVersion) <= 0;
+      if (headUnchanged && (versionUnchanged || !hasSemverPair)) {
+        return {
+          ok: false,
+          error: newVersion
+            ? `更新后版本仍为 v${newVersion}（源码提交未变化），请检查仓库 remote/fetch 配置。`
+            : '源码提交未变化，请检查仓库 remote/fetch 配置。',
+        };
+      }
+
       return {
         ok: true,
         newVersion,
